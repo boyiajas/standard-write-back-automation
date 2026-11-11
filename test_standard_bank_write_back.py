@@ -420,11 +420,15 @@ class HandoverBatchTests(unittest.TestCase):
         mappings, _ = write_back.load_message_mappings(write_back.DEFAULT_MAPPINGS_FILE)
         note = {
             **self._note(), "stagecode": "MT355",
-            "description": "  EVENT   DESCRIPTION\r\n\r\nSecond   line  ",
+            "description": (
+                "  EVENT   DESCRIPTION\r\n\r\nSecond   line with additional email content  "
+            ),
         }
         enriched = write_back.add_message_data(note, self._matter(), mappings)
         fields = {field["name"]: field for field in enriched["message_data"]["fields"]}
-        self.assertEqual(fields["Text"]["value"], "EVENT DESCRIPTION Second line")
+        cleaned = "EVENT DESCRIPTION Second line with additional email content"
+        self.assertEqual(fields["Text"]["value"], cleaned[:40])
+        self.assertEqual(len(fields["Text"]["value"]), 40)
         self.assertEqual(fields["Text"]["source"], "FileNote.Description")
 
     def test_mt329_each_note_uses_its_own_description_for_both_fields(self) -> None:

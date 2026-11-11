@@ -86,7 +86,7 @@ For example:
 
 `321_Defended_Matter_20261008_060000.csv`
 
-The bank envelope begins with `suite, lawRef, messageID, sender, senderUser, recipient, date, dateTime`; `suite` is `316` and `messageID` is the numeric MT ID. Every file ends with a blank `CACS Supplier` field for Traq. MT321 retains the supplied sample fields and legacy `Acccount Number` spelling before that new field. Other stages use `Account Number`. MT303 always uses `L` for PTP type, MT334 takes its place from the matter court fields, and MT355 Text is reduced to single spacing on one line. CSVs are plain UTF-8 with CRLF records.
+The bank envelope begins with `suite, lawRef, messageID, sender, senderUser, recipient, date, dateTime`; `suite` is `316` and `messageID` is the numeric MT ID. Every file ends with a blank `CACS Supplier` field for Traq. MT321 retains the supplied sample fields and legacy `Acccount Number` spelling before that new field. Other stages use `Account Number`. MT303 always uses `L` for PTP type and MT334 takes its place from the matter court fields. Every mapped `Text` field contains at most the first 40 characters; MT355 first reduces whitespace to single spacing on one line. CSVs are plain UTF-8 with CRLF records.
 
 ## Manual commands
 

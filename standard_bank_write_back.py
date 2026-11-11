@@ -35,7 +35,7 @@ DEFAULT_STAGES_FILE = Path(__file__).resolve().parent / "SBSA Panel L LegalSuite
 DEFAULT_MAPPINGS_FILE = Path(__file__).resolve().parent / "SD-E4 Message ID Mappings.xlsx"
 DEFAULT_DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads_sbsa"
 DEFAULT_CSV_DIR = Path(__file__).resolve().parent / "output_sbsa"
-EXPORT_FORMAT_VERSION = 14
+EXPORT_FORMAT_VERSION = 15
 HANDOVER_MONITOR_START = dt.date(2026, 10, 6)
 NOTE_STATE_FILENAME = "write_back_note_state.json"
 FTP_WRITE_BACK_DIR = "/LSW TO APT/SBSA Panel Write Back Data"
@@ -48,6 +48,7 @@ WRITE_BACK_REPORT_TO = (
 )
 BANK_SUITE_CODE = "316"
 CACS_SUPPLIER_HEADER = "CACS Supplier"
+TEXT_FIELD_MAX_LENGTH = 40
 BANK_ENVELOPE_HEADERS = (
     "suite", "lawRef", "messageID", "sender", "senderUser", "recipient", "date", "dateTime",
 )
@@ -499,8 +500,11 @@ def _field_value(field: dict, mt_id: str, matter: dict, note: dict,
         return (value, "Matter.CaseNumber") if value else (None, None)
     if name == "text":
         value = note.get("description")
-        if mt_id == "MT355" and value is not None:
-            value = re.sub(r"\s+", " ", str(value)).strip()
+        if value is not None:
+            value = str(value).strip()
+            if mt_id == "MT355":
+                value = re.sub(r"\s+", " ", value)
+            value = value[:TEXT_FIELD_MAX_LENGTH]
         return (value, "FileNote.Description") if value else (None, None)
     return None, None
 
