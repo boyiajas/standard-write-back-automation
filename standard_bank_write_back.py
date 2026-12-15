@@ -10,6 +10,8 @@ only; fields without a confirmed source remain empty.
 import argparse
 import csv
 import datetime as dt
+import email.utils
+import fcntl
 import ftplib
 import hashlib
 import io
@@ -17,9 +19,11 @@ import json
 import os
 import re
 import smtplib
+import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
@@ -29,6 +33,45 @@ from urllib import error, parse, request
 from zoneinfo import ZoneInfo
 
 from env_config import load_env_file
+
+
+LOCAL_TIMEZONE = ZoneInfo("Africa/Johannesburg")
+
+
+def log_event(message: str, *, error: bool = False) -> None:
+    """Write an immediately flushed, timestamped operational log entry."""
+    timestamp = dt.datetime.now(LOCAL_TIMEZONE).isoformat(timespec="seconds")
+    print(f"{timestamp} | pid={os.getpid()} | {message}", file=sys.stderr if error else sys.stdout,
+          flush=True)
+
+
+class SingleInstanceLock:
+    """Prevent cron, systemd, and manual invocations from overlapping."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.handle.close()
+            self.handle = None
+            raise RuntimeError(f"Another Standard Bank write-back run holds lock {self.path}") from exc
+        self.handle.seek(0)
+        self.handle.truncate()
+        self.handle.write(f"pid={os.getpid()} started={dt.datetime.now(LOCAL_TIMEZONE).isoformat()}\n")
+        self.handle.flush()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback) -> None:
+        if self.handle is not None:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+            self.handle = None
 
 
 DEFAULT_STAGES_FILE = Path(__file__).resolve().parent / "SBSA Panel L LegalSuite Stages.xlsx"
@@ -108,6 +151,9 @@ DEBT_REVIEW_HANDOVER_DIRS = (
     "SBSA/Debt Review/Debt_Review_ Handover_APT_LWS",
 )
 ENGLISH_MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+MATTER_BATCH_SIZE = 100
+_last_legalsuite_request_at: float | None = None
+_shared_legalsuite_limiter: "SharedLegalSuiteLimiter | None" = None
 
 
 @dataclass(frozen=True)
@@ -240,9 +286,197 @@ def load_message_mappings(workbook_path: Path) -> tuple[dict[str, dict], list[st
     return mappings, warnings
 
 
-def _fetch_records(table: str, where: str | list[str], api_key: str, timeout: int = 30) -> list[dict]:
-    clauses = [where] if isinstance(where, str) else where
-    form = parse.urlencode([("where[]", clause) for clause in clauses]).encode("utf-8")
+def _request_interval() -> float:
+    raw = os.getenv("LEGALSUITE_REQUEST_INTERVAL_SECONDS", "0").strip()
+    try:
+        interval = float(raw or "0")
+    except ValueError as exc:
+        raise ValueError("LEGALSUITE_REQUEST_INTERVAL_SECONDS must be a number") from exc
+    if interval < 0:
+        raise ValueError("LEGALSUITE_REQUEST_INTERVAL_SECONDS cannot be negative")
+    return interval
+
+
+def _positive_int_setting(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a whole number") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be greater than zero")
+    return value
+
+
+def _nonnegative_float_setting(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum:g}")
+    return value
+
+
+class SharedLegalSuiteLimiter:
+    """Coordinate LegalSuite quotas with other processes through SQLite."""
+
+    def __init__(self, database_path: str, max_concurrent: int, max_per_minute: int,
+                 max_per_day: int, window_seconds: float, safety_seconds: float,
+                 timezone_name: str) -> None:
+        self.database_path = database_path
+        self.max_concurrent = max_concurrent
+        self.max_per_minute = max_per_minute
+        self.max_per_day = max_per_day
+        self.window_seconds = max(1.0, window_seconds)
+        self.safety_seconds = max(0.0, safety_seconds)
+        try:
+            self.timezone = ZoneInfo(timezone_name)
+        except Exception as exc:
+            raise ValueError(f"LEGALSUITE_LIMIT_TIMEZONE is invalid: {timezone_name}") from exc
+        self._initialize()
+
+    def acquire(self, endpoint: str) -> str:
+        token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        while True:
+            now = time.time()
+            wait_seconds = 0.0
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "DELETE FROM active_requests WHERE acquired_at < ?",
+                    (now - 300.0,),
+                )
+                day_start, next_day = self._day_bounds(now)
+                connection.execute("DELETE FROM request_history WHERE started_at < ?", (day_start,))
+                active_count = connection.execute(
+                    "SELECT COUNT(*) FROM active_requests"
+                ).fetchone()[0]
+                minute_count, oldest_minute = connection.execute(
+                    "SELECT COUNT(*), MIN(started_at) FROM request_history WHERE started_at > ?",
+                    (now - self.window_seconds,),
+                ).fetchone()
+                daily_count = connection.execute(
+                    "SELECT COUNT(*) FROM request_history WHERE started_at >= ?",
+                    (day_start,),
+                ).fetchone()[0]
+
+                if daily_count >= self.max_per_day:
+                    wait_seconds = max(0.25, next_day - now + self.safety_seconds)
+                elif minute_count >= self.max_per_minute:
+                    wait_seconds = max(
+                        0.25,
+                        float(oldest_minute) + self.window_seconds - now + self.safety_seconds,
+                    )
+                elif active_count >= self.max_concurrent:
+                    wait_seconds = 0.25
+                else:
+                    connection.execute(
+                        "INSERT INTO active_requests(token, acquired_at, pid, endpoint) VALUES (?, ?, ?, ?)",
+                        (token, now, os.getpid(), endpoint),
+                    )
+                    connection.execute(
+                        "INSERT INTO request_history(started_at, pid, endpoint) VALUES (?, ?, ?)",
+                        (now, os.getpid(), endpoint),
+                    )
+                    connection.commit()
+                    return token
+                connection.commit()
+            time.sleep(min(wait_seconds, 60.0))
+
+    def release(self, token: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM active_requests WHERE token = ?", (token,))
+            connection.commit()
+
+    def _initialize(self) -> None:
+        Path(self.database_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS active_requests ("
+                "token TEXT PRIMARY KEY, acquired_at REAL NOT NULL, pid INTEGER NOT NULL, endpoint TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS request_history ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, started_at REAL NOT NULL, "
+                "pid INTEGER NOT NULL, endpoint TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS request_history_started_at_idx ON request_history(started_at)"
+            )
+            connection.commit()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.database_path, timeout=30.0)
+
+    def _day_bounds(self, timestamp: float) -> tuple[float, float]:
+        local_now = dt.datetime.fromtimestamp(timestamp, self.timezone)
+        day_start = dt.datetime.combine(local_now.date(), dt.time.min, tzinfo=self.timezone)
+        next_day = dt.datetime.combine(
+            local_now.date() + dt.timedelta(days=1), dt.time.min, tzinfo=self.timezone
+        )
+        return day_start.timestamp(), next_day.timestamp()
+
+
+def _get_shared_legalsuite_limiter() -> SharedLegalSuiteLimiter:
+    global _shared_legalsuite_limiter
+    if _shared_legalsuite_limiter is None:
+        database_path = os.getenv(
+            "LEGALSUITE_LIMITER_DB", "/tmp/legalsuite_api_limiter.sqlite"
+        ).strip()
+        if not database_path:
+            raise ValueError("LEGALSUITE_LIMITER_DB cannot be blank")
+        _shared_legalsuite_limiter = SharedLegalSuiteLimiter(
+            database_path=database_path,
+            max_concurrent=_positive_int_setting("LEGALSUITE_MAX_CONCURRENT_REQUESTS", 2),
+            max_per_minute=_positive_int_setting("LEGALSUITE_MAX_REQUESTS_PER_MINUTE", 45),
+            max_per_day=_positive_int_setting("LEGALSUITE_MAX_REQUESTS_PER_DAY", 9000),
+            window_seconds=_nonnegative_float_setting(
+                "LEGALSUITE_RATE_WINDOW_SECONDS", 60.0, minimum=1.0
+            ),
+            safety_seconds=_nonnegative_float_setting(
+                "LEGALSUITE_RATE_SAFETY_SECONDS", 1.0
+            ),
+            timezone_name=os.getenv(
+                "LEGALSUITE_LIMIT_TIMEZONE", "Africa/Johannesburg"
+            ).strip(),
+        )
+    return _shared_legalsuite_limiter
+
+
+def _pace_legalsuite_request() -> None:
+    global _last_legalsuite_request_at
+    interval = _request_interval()
+    now = time.monotonic()
+    if interval and _last_legalsuite_request_at is not None:
+        remaining = interval - (now - _last_legalsuite_request_at)
+        if remaining > 0:
+            time.sleep(remaining)
+    _last_legalsuite_request_at = time.monotonic()
+
+
+def _retry_after_seconds(exc: error.HTTPError, now: dt.datetime | None = None) -> float | None:
+    value = exc.headers.get("Retry-After") if exc.headers is not None else None
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdecimal():
+        return min(float(value), 300.0)
+    try:
+        retry_at = email.utils.parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=dt.timezone.utc)
+        current = now or dt.datetime.now(dt.timezone.utc)
+        return min(max((retry_at - current).total_seconds(), 0.0), 300.0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _fetch_records_form(table: str, form_items: list[tuple[str, str]], api_key: str,
+                        timeout: int = 30) -> list[dict]:
+    form = parse.urlencode(form_items).encode("utf-8")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/x-www-form-urlencoded",
@@ -250,18 +484,26 @@ def _fetch_records(table: str, where: str | list[str], api_key: str, timeout: in
     api_request = request.Request(f"{API_BASE}/{table}/get", data=form, headers=headers, method="POST")
 
     for attempt in range(3):
+        delay = None
         try:
-            with request.urlopen(api_request, timeout=timeout) as response:
-                payload = json.load(response)
+            _pace_legalsuite_request()
+            limiter = _get_shared_legalsuite_limiter()
+            permit = limiter.acquire(f"/{table}/get")
+            try:
+                with request.urlopen(api_request, timeout=timeout) as response:
+                    payload = json.load(response)
+            finally:
+                limiter.release(permit)
             break
         except error.HTTPError as exc:
             if exc.code not in RETRYABLE_STATUSES or attempt == 2:
                 raise RuntimeError(f"LegalSuite returned HTTP {exc.code}") from exc
+            delay = _retry_after_seconds(exc) if exc.code == 429 else None
         except (error.URLError, TimeoutError) as exc:
             if attempt == 2:
                 raise RuntimeError(f"Could not reach LegalSuite: {exc}") from exc
         if attempt < 2:
-            time.sleep(2 * (attempt + 1))
+            time.sleep(delay if delay is not None else 2 * (attempt + 1))
 
     if not isinstance(payload, dict):
         raise ValueError("LegalSuite returned an unexpected response")
@@ -271,6 +513,19 @@ def _fetch_records(table: str, where: str | list[str], api_key: str, timeout: in
     if not isinstance(notes, list) or any(not isinstance(note, dict) for note in notes):
         raise ValueError(f"LegalSuite response does not contain a {table} list")
     return notes
+
+
+def _fetch_records(table: str, where: str | list[str], api_key: str, timeout: int = 30) -> list[dict]:
+    clauses = [where] if isinstance(where, str) else where
+    return _fetch_records_form(table, [("where[]", clause) for clause in clauses], api_key, timeout)
+
+
+def _fetch_records_wherein(table: str, field: str, values: list[str], api_key: str,
+                            timeout: int = 30) -> list[dict]:
+    if not values:
+        return []
+    form_items = [("wherein[]", field), *(("wherein[]", value) for value in values)]
+    return _fetch_records_form(table, form_items, api_key, timeout)
 
 
 def fetch_filenotes(matter_id: str, api_key: str, timeout: int = 30) -> list[dict]:
@@ -297,6 +552,48 @@ def fetch_matters_by_reference(client_id: str, reference: str, api_key: str, tim
         if str(matter.get("clientid") or "").strip() == client_id
         and normalize_reference(matter.get("theirref")) == reference
     ]
+
+
+def _chunks(values: list[str], size: int = MATTER_BATCH_SIZE):
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
+def fetch_matters_by_references(accounts: list[HandoverAccount], api_key: str,
+                                timeout: int = 30) -> dict[tuple[str, str], list[dict]]:
+    """Batch matter reads, retaining the original ClientID + TheirRef matching rule."""
+    references = sorted({account.reference for account in accounts
+                         if account.client_id is not None and account.reference})
+    index: dict[tuple[str, str], list[dict]] = {}
+    for batch in _chunks(references):
+        matters = _fetch_records_wherein("matter", "Matter.TheirRef", batch, api_key, timeout)
+        for matter in matters:
+            key = (
+                str(matter.get("clientid") or "").strip(),
+                normalize_reference(matter.get("theirref")),
+            )
+            if key[0] and key[1]:
+                index.setdefault(key, []).append(matter)
+    return index
+
+
+def fetch_matters_by_ids(matter_ids: list[str], api_key: str,
+                         timeout: int = 30) -> dict[str, dict]:
+    """Batch exact RecordID reads and reject duplicate records."""
+    result: dict[str, dict] = {}
+    for batch in _chunks(sorted(set(matter_ids), key=int)):
+        matters = _fetch_records_wherein("matter", "Matter.RecordID", batch, api_key, timeout)
+        for matter in matters:
+            matter_id = str(matter.get("recordid") or "").strip()
+            if matter_id not in batch:
+                continue
+            if matter_id in result:
+                raise ValueError(f"Expected one matter with RecordID {matter_id}; found multiple")
+            result[matter_id] = matter
+    missing = sorted(set(matter_ids) - result.keys(), key=int)
+    if missing:
+        raise ValueError(f"Expected matters with RecordIDs {', '.join(missing)}; not found")
+    return result
 
 
 def fetch_debtor_party(matter_id: str, api_key: str, timeout: int = 30) -> dict | None:
@@ -1035,6 +1332,7 @@ def send_failure_notification(error_message: str, run_context: str) -> bool:
 def process_handover_source(source: HandoverSource, path: Path, api_key: str,
                             stage_codes: set[str], mappings: dict[str, dict]) -> tuple[dict[str, list[dict[str, object]]], dict[str, int]]:
     accounts = read_handover_accounts(path)
+    matter_lookup = fetch_matters_by_references(accounts, api_key)
     rows_by_stage: dict[str, list[dict[str, object]]] = {}
     counts = {"accounts": len(accounts), "new_matters": 0, "excluded": 0,
               "not_new": 0, "pending": 0, "file_notes": 0}
@@ -1043,7 +1341,7 @@ def process_handover_source(source: HandoverSource, path: Path, api_key: str,
             counts["pending"] += 1
             print(f"Handover row {account.row_number}: missing mapped client code or reference", file=sys.stderr)
             continue
-        matters = fetch_matters_by_reference(account.client_id, account.reference, api_key)
+        matters = matter_lookup.get((account.client_id, account.reference), [])
         if not matters:
             counts["pending"] += 1
             print(f"Handover row {account.row_number}: matter not found yet", file=sys.stderr)
@@ -1183,6 +1481,7 @@ def backup_note_state_to_ftp(ftp: ftplib.FTP, state: dict) -> str:
             ftp.delete(f"{FTP_STATE_BACKUP_DIR}/{old_name}")
         except ftplib.all_errors as exc:
             print(f"Could not prune old FTP state backup {old_name}: {exc}", file=sys.stderr)
+    log_event(f"FTP state backup completed | remote_path={remote_path} bytes={len(payload)}")
     return remote_path
 
 
@@ -1235,64 +1534,75 @@ def _ftp_file_exists(ftp: ftplib.FTP, remote_path: str) -> bool:
 
 
 def _register_handover_matters(ftp: ftplib.FTP, sources: list[HandoverSource],
-                               state: dict, args: argparse.Namespace, api_key: str) -> dict[str, int]:
+                               state: dict, args: argparse.Namespace, api_key: str,
+                               matter_cache: dict[str, dict] | None = None) -> dict[str, int]:
     matters = state["matters"]
     counts = {"handover_files": len(sources), "accounts": 0, "registered": 0,
               "pending": 0, "excluded": 0, "not_new": 0}
+    entries: list[tuple[HandoverSource, HandoverAccount]] = []
     for source in sources:
         local_path = download_handover_source(ftp, source, args.download_dir)
-        for account in read_handover_accounts(local_path):
-            counts["accounts"] += 1
-            if account.client_id is None or not account.reference:
-                counts["pending"] += 1
-                continue
-            matches = fetch_matters_by_reference(account.client_id, account.reference, api_key)
-            if not matches:
-                counts["pending"] += 1
-                print(f"Handover row {account.row_number}: matter not found yet", file=sys.stderr)
-                continue
-            matches = [matter for matter in matches if _is_new_handover_matter(matter, source.handover_date)]
-            if len(matches) != 1:
-                counts["pending" if len(matches) > 1 else "not_new"] += 1
-                continue
-            matter = matches[0]
-            instructed = _matter_instructed_date(matter)
-            if instructed is None or instructed < HANDOVER_MONITOR_START:
-                counts["not_new"] += 1
-                continue
-            if matter_eligibility_reasons(matter):
-                counts["excluded"] += 1
-                continue
-            matter_id = str(matter.get("recordid") or "").strip()
-            if not matter_id.isdecimal():
-                raise ValueError(f"Handover row {account.row_number}: matched matter has no RecordID")
-            previous = matters.get(matter_id, {})
-            source_ids = sorted(set(previous.get("handover_sources", [])) | {source.identity})
-            matters[matter_id] = {
-                "matter_id": matter_id,
-                "client_id": account.client_id,
-                "account_reference": account.reference,
-                "file_ref": str(matter.get("fileref") or ""),
-                "date_instructed": instructed.isoformat(),
-                "physical_city": account.physical_city,
-                "handover_date": source.handover_date.isoformat(),
-                "handover_sources": source_ids,
-                "sent_file_note_ids": sorted(set(previous.get("sent_file_note_ids", []))),
-            }
-            if not previous:
-                counts["registered"] += 1
+        entries.extend((source, account) for account in read_handover_accounts(local_path))
+    counts["accounts"] = len(entries)
+    lookup = fetch_matters_by_references([account for _, account in entries], api_key)
+    for source, account in entries:
+        if account.client_id is None or not account.reference:
+            counts["pending"] += 1
+            continue
+        matches = lookup.get((account.client_id, account.reference), [])
+        if not matches:
+            counts["pending"] += 1
+            print(f"Handover row {account.row_number}: matter not found yet", file=sys.stderr)
+            continue
+        matches = [matter for matter in matches if _is_new_handover_matter(matter, source.handover_date)]
+        if len(matches) != 1:
+            counts["pending" if len(matches) > 1 else "not_new"] += 1
+            continue
+        matter = matches[0]
+        instructed = _matter_instructed_date(matter)
+        if instructed is None or instructed < HANDOVER_MONITOR_START:
+            counts["not_new"] += 1
+            continue
+        if matter_eligibility_reasons(matter):
+            counts["excluded"] += 1
+            continue
+        matter_id = str(matter.get("recordid") or "").strip()
+        if not matter_id.isdecimal():
+            raise ValueError(f"Handover row {account.row_number}: matched matter has no RecordID")
+        if matter_cache is not None:
+            matter_cache[matter_id] = matter
+        previous = matters.get(matter_id, {})
+        source_ids = sorted(set(previous.get("handover_sources", [])) | {source.identity})
+        matters[matter_id] = {
+            "matter_id": matter_id,
+            "client_id": account.client_id,
+            "account_reference": account.reference,
+            "file_ref": str(matter.get("fileref") or ""),
+            "date_instructed": instructed.isoformat(),
+            "physical_city": account.physical_city,
+            "handover_date": source.handover_date.isoformat(),
+            "handover_sources": source_ids,
+            "sent_file_note_ids": sorted(set(previous.get("sent_file_note_ids", []))),
+        }
+        if not previous:
+            counts["registered"] += 1
     return counts
 
 
 def _collect_unsent_file_notes(state: dict, api_key: str, stage_codes: set[str],
-                               mappings: dict[str, dict]) -> tuple[dict[str, list[dict[str, object]]],
+                               mappings: dict[str, dict],
+                               matter_cache: dict[str, dict] | None = None) -> tuple[dict[str, list[dict[str, object]]],
                                                                     dict[str, list[str]], dict[str, int]]:
     rows_by_stage: dict[str, list[dict[str, object]]] = {}
     note_ids_by_matter: dict[str, list[str]] = {}
     counts = {"new_matters": 0, "file_notes": 0, "excluded": 0,
               "not_new": 0, "pending": 0}
+    if matter_cache is not None:
+        missing_ids = [matter_id for matter_id in state["matters"] if matter_id not in matter_cache]
+        if missing_ids:
+            matter_cache.update(fetch_matters_by_ids(missing_ids, api_key))
     for matter_id, registration in sorted(state["matters"].items(), key=lambda item: int(item[0])):
-        matter = fetch_matter(matter_id, api_key)
+        matter = matter_cache[matter_id] if matter_cache is not None else fetch_matter(matter_id, api_key)
         instructed = _matter_instructed_date(matter)
         if instructed is None or instructed < HANDOVER_MONITOR_START:
             counts["not_new"] += 1
@@ -1353,9 +1663,19 @@ def _finish_pending_batch(ftp: ftplib.FTP, state: dict, state_path: Path) -> Non
                 write_csv(local_path, rows, headers)
                 item["local_path"] = str(local_path.resolve())
                 print(f"Rebuilt pending write-back CSV from state backup: {local_path}")
+            log_event(
+                f"FTP CSV upload starting | stage={item['mt_id']} local_path={local_path} "
+                f"remote_path={remote_path} bytes={local_path.stat().st_size}"
+            )
             uploaded_path = upload_csv_to_ftp(ftp, local_path, FTP_WRITE_BACK_DIR, item["mt_id"])
             if uploaded_path != remote_path:
                 raise RuntimeError(f"Unexpected FTP path for pending upload: {uploaded_path}")
+            log_event(
+                f"FTP CSV upload completed | stage={item['mt_id']} remote_path={remote_path} "
+                f"bytes={local_path.stat().st_size}"
+            )
+        else:
+            log_event(f"FTP CSV upload skipped; exact remote file exists | remote_path={remote_path}")
         if not item.get("uploaded"):
             item["uploaded"] = True
             _save_note_state(state_path, state, ftp)
@@ -1386,8 +1706,8 @@ def _daily_monitor_source() -> HandoverSource:
     )
 
 
-def run_incremental_handover_batch(args: argparse.Namespace, api_key: str,
-                                   stage_codes: set[str], mappings: dict[str, dict]) -> int:
+def _run_incremental_handover_batch_once(args: argparse.Namespace, api_key: str,
+                                         stage_codes: set[str], mappings: dict[str, dict]) -> int:
     """Monitor matters handed over since 6 October and export unseen FileNote IDs."""
     state_path = args.csv_dir / NOTE_STATE_FILENAME
     missing = [
@@ -1406,10 +1726,13 @@ def run_incremental_handover_batch(args: argparse.Namespace, api_key: str,
         sources = discover_ftp_handover_sources_since(ftp, HANDOVER_MONITOR_START, today)
         if args.latest_only:
             sources = newest_sources(sources)
-        discovery = _register_handover_matters(ftp, sources, state, args, api_key)
+        matter_cache: dict[str, dict] = {}
+        discovery = _register_handover_matters(
+            ftp, sources, state, args, api_key, matter_cache
+        )
         _save_note_state(state_path, state, ftp)
         rows_by_stage, note_ids_by_matter, counts = _collect_unsent_file_notes(
-            state, api_key, stage_codes, mappings
+            state, api_key, stage_codes, mappings, matter_cache
         )
         counts.update({
             "accounts": discovery["accounts"],
@@ -1469,6 +1792,33 @@ def run_incremental_handover_batch(args: argparse.Namespace, api_key: str,
             ftp.quit()
         except ftplib.all_errors:
             ftp.close()
+
+
+def run_incremental_handover_batch(args: argparse.Namespace, api_key: str,
+                                   stage_codes: set[str], mappings: dict[str, dict]) -> int:
+    """Run the incremental workflow, reconnecting by safely restarting after FTP failures."""
+    attempts = _positive_int_setting("SBSA_FTP_RUN_ATTEMPTS", 3)
+    delay = _nonnegative_float_setting("SBSA_FTP_RETRY_DELAY_SECONDS", 5.0)
+    retryable = ftplib.all_errors
+    for attempt in range(1, attempts + 1):
+        try:
+            log_event(f"Incremental write-back attempt started | attempt={attempt}/{attempts}")
+            return _run_incremental_handover_batch_once(args, api_key, stage_codes, mappings)
+        except retryable as exc:
+            if attempt == attempts:
+                raise RuntimeError(
+                    f"Incremental FTP workflow failed after {attempts} attempts: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            wait_seconds = delay * (2 ** (attempt - 1))
+            log_event(
+                f"Incremental FTP workflow interrupted; reconnecting and restarting | "
+                f"attempt={attempt}/{attempts} retry_in={wait_seconds:g}s "
+                f"error={type(exc).__name__}: {exc}",
+                error=True,
+            )
+            time.sleep(wait_seconds)
+    raise AssertionError("unreachable")
 
 
 def run_handover_batch(args: argparse.Namespace, api_key: str, stage_codes: set[str],
@@ -1637,7 +1987,14 @@ def main(argv: list[str] | None = None) -> int:
         if not stage_codes:
             raise ValueError("The stages and message mapping workbooks have no Message IDs in common")
         if args.matter_id is None:
-            return run_handover_batch(args, api_key, stage_codes, mappings)
+            lock_path = Path(os.getenv(
+                "SBSA_WRITE_BACK_LOCK_FILE", "/tmp/standard_bank_write_back.lock"
+            )).expanduser()
+            log_event(f"Write-back batch starting | lock_path={lock_path}")
+            with SingleInstanceLock(lock_path):
+                result = run_handover_batch(args, api_key, stage_codes, mappings)
+            log_event(f"Write-back batch finished | exit_code={result}")
+            return result
         matter = fetch_matter(args.matter_id, api_key)
         exclusion_reasons = matter_eligibility_reasons(matter)
         notes = fetch_filenotes(args.matter_id, api_key) if not exclusion_reasons else []
@@ -1663,7 +2020,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(formatted)
         return 0
     except (OSError, ValueError, RuntimeError, ftplib.Error, EOFError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        log_event(f"Write-back failed | error={type(exc).__name__}: {exc}", error=True)
         context = f"matter_id={args.matter_id}" if args.matter_id else "handover batch"
         send_failure_notification(str(exc), context)
         return 1

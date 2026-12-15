@@ -29,7 +29,12 @@ Required `.env` values:
 FTP_HOST=...
 FTP_USER=...
 FTP_PASS=...
+SBSA_FTP_RUN_ATTEMPTS=3
+SBSA_FTP_RETRY_DELAY_SECONDS=5
+SBSA_WRITE_BACK_LOCK_FILE=/tmp/standard_bank_write_back.lock
 LEGALSUITE_API_KEY=...
+# Optional; use 1.1 to keep requests slightly under one per second.
+LEGALSUITE_REQUEST_INTERVAL_SECONDS=0
 MAIL_HOST=...
 MAIL_PORT=587
 MAIL_USERNAME=...
@@ -38,6 +43,11 @@ MAIL_AUTH_MODE=login
 MAIL_ENCRYPTION=tls
 MAIL_FROM_ADDRESS=...
 ```
+
+The three `SBSA_` settings are optional. The daily workflow restarts safely after temporary
+FTP failures, with exponential backoff between attempts. Exact remote filenames and the
+pending-batch state prevent a successful upload from being repeated after a lost FTP response.
+The lock file prevents cron, systemd, and manual invocations from overlapping on the same host.
 
 The write-back directory is fixed in the script as:
 
@@ -128,6 +138,8 @@ Example cron entry, following the requested deployment style:
 ```
 
 This runs daily at 05:30 in the server's configured timezone. Confirm the timezone with `timedatectl`; the script itself uses Africa/Johannesburg when selecting dates and naming files.
+
+If another LegalSuite automation also starts at 05:30, stagger its cron entry so the two jobs do not compete for the API at the same time. Matter lookups in this script are batched in groups of 100, and HTTP 429 retries honour the server's `Retry-After` header.
 
 Before enabling the cron entry, run the same command manually and verify the generated output, FTP destination, and SMTP result. Do not use `--force` in cron.
 

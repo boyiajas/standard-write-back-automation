@@ -191,7 +191,8 @@ class HandoverBatchTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"LEGALSUITE_API_KEY": "test-key"}),
                 patch.object(write_back, "load_env_file"),
-                patch.object(write_back, "fetch_matters_by_reference", return_value=lookup) as fetch_matters,
+                patch.object(write_back, "fetch_matters_by_references",
+                             return_value={("150307", "00012345678"): lookup}) as fetch_matters,
                 patch.object(write_back, "fetch_filenotes", return_value=notes) as fetch_notes,
                 redirect_stdout(io.StringIO()),
             ):
@@ -525,7 +526,8 @@ class HandoverBatchTests(unittest.TestCase):
             workbook = self._workbook(Path(directory))
             source = write_back.local_handover_sources([workbook])[0]
             with (
-                patch.object(write_back, "fetch_matters_by_reference", return_value=[self._matter()]),
+                patch.object(write_back, "fetch_matters_by_references",
+                             return_value={("150307", "00012345678"): [self._matter()]}),
                 patch.object(write_back, "fetch_filenotes", return_value=[note]),
                 patch.object(write_back, "fetch_debtor_party", return_value=party) as fetch_party,
             ):
@@ -565,7 +567,10 @@ class HandoverBatchTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"LEGALSUITE_API_KEY": "test-key"}),
                 patch.object(write_back, "load_env_file"),
-                patch.object(write_back, "fetch_matters_by_reference", side_effect=[[], [self._matter()]]) as fetch_matters,
+                patch.object(
+                    write_back, "fetch_matters_by_references",
+                    side_effect=[{}, {("150307", "00012345678"): [self._matter()]}],
+                ) as fetch_matters,
                 patch.object(write_back, "fetch_filenotes", return_value=[self._note()]) as fetch_notes,
                 redirect_stdout(io.StringIO()),
                 patch("sys.stderr", new_callable=io.StringIO),
@@ -827,6 +832,96 @@ class IncrementalFileNoteTests(unittest.TestCase):
             self.assertIsNotNone(state["pending_batch"])
             self.assertTrue(state["pending_batch"]["files"][0]["uploaded"])
             self.assertEqual(state["matters"]["600001"]["sent_file_note_ids"], ["700001"])
+
+
+class RequestReductionTests(unittest.TestCase):
+    def test_matter_reference_lookup_batches_and_keeps_client_pairing(self) -> None:
+        accounts = [
+            write_back.HandoverAccount(index, "CODE", "150307", f"{index:011d}")
+            for index in range(1, 206)
+        ]
+        accounts.append(write_back.HandoverAccount(206, "OTHER", "334695", "00000000001"))
+
+        def response(_table, _field, references, _key, _timeout=30):
+            rows = [{"recordid": str(int(reference)), "clientid": "150307", "theirref": reference}
+                    for reference in references]
+            if "00000000001" in references:
+                rows.append({"recordid": "999999", "clientid": "334695",
+                             "theirref": "00000000001"})
+            return rows
+
+        with patch.object(write_back, "_fetch_records_wherein", side_effect=response) as fetch:
+            index = write_back.fetch_matters_by_references(accounts, "test-key")
+
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual([len(call.args[2]) for call in fetch.call_args_list], [100, 100, 5])
+        self.assertEqual(index[("150307", "00000000001")][0]["recordid"], "1")
+        self.assertEqual(index[("334695", "00000000001")][0]["recordid"], "999999")
+
+    def test_registered_matter_cache_avoids_second_matter_read(self) -> None:
+        fixture = IncrementalFileNoteTests()
+        state = fixture._state()
+        matter = fixture._matter()
+        mappings, _ = write_back.load_message_mappings(write_back.DEFAULT_MAPPINGS_FILE)
+        with (
+            patch.object(write_back, "fetch_matter") as fetch_one,
+            patch.object(write_back, "fetch_matters_by_ids") as fetch_many,
+            patch.object(write_back, "fetch_filenotes", return_value=[]),
+        ):
+            write_back._collect_unsent_file_notes(
+                state, "test-key", {"MT300"}, mappings, {"600001": matter}
+            )
+        fetch_one.assert_not_called()
+        fetch_many.assert_not_called()
+
+    def test_retry_after_header_controls_429_delay(self) -> None:
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        refused = write_back.error.HTTPError(
+            "https://api.legalsuite.net/matter/get", 429, "busy", {"Retry-After": "7"}, None
+        )
+        with (
+            patch.object(write_back.request, "urlopen",
+                         side_effect=[refused, Response(b'{"data": []}')]),
+            patch.object(write_back, "_pace_legalsuite_request"),
+            patch.object(write_back.time, "sleep") as sleep,
+        ):
+            self.assertEqual(write_back._fetch_records("matter", "Matter.RecordID,=,1", "key"), [])
+        sleep.assert_called_once_with(7.0)
+
+
+class OperationalResilienceTests(unittest.TestCase):
+    def test_incremental_workflow_restarts_after_broken_pipe(self) -> None:
+        args = object()
+        with (
+            patch.dict(os.environ, {
+                "SBSA_FTP_RUN_ATTEMPTS": "3",
+                "SBSA_FTP_RETRY_DELAY_SECONDS": "0",
+            }),
+            patch.object(
+                write_back, "_run_incremental_handover_batch_once",
+                side_effect=[BrokenPipeError(32, "Broken pipe"), 0],
+            ) as run_once,
+            patch.object(write_back.time, "sleep") as sleep,
+        ):
+            result = write_back.run_incremental_handover_batch(args, "key", {"MT300"}, {})
+
+        self.assertEqual(result, 0)
+        self.assertEqual(run_once.call_count, 2)
+        sleep.assert_called_once_with(0.0)
+
+    def test_single_instance_lock_rejects_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "write-back.lock"
+            with write_back.SingleInstanceLock(lock_path):
+                with self.assertRaisesRegex(RuntimeError, "Another Standard Bank write-back run"):
+                    with write_back.SingleInstanceLock(lock_path):
+                        pass
 
 
 if __name__ == "__main__":
